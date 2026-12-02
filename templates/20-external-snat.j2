@@ -1,0 +1,87 @@
+#!/bin/bash
+# {{ ansible_managed }}
+#
+# netfilter-persistent plugin: external SNAT for virtual machines.
+#
+# Keeps the nat chain {{ external_snat_chain | default('EXTERNAL_SNAT') }} with one SNAT rule per external IP
+# (chunks of {{ external_snat_vms_per_ip }} VM addresses) plus a fallback rule, and exactly one
+# jump from POSTROUTING. Idempotent: re-applies SNAT on save/start/flush.
+
+set -euo pipefail
+
+CHAIN="{{ external_snat_chain | default('EXTERNAL_SNAT') }}"
+VM_SUBNET="{{ external_vm_private_subnet }}"
+IFACE="{{ external_interface }}"
+RULES_V4="/etc/iptables/rules.v4"
+
+IPTABLES="$(command -v iptables || echo /usr/sbin/iptables)"
+IPTABLES_SAVE="$(command -v iptables-save || echo /usr/sbin/iptables-save)"
+
+{% set net3 = external_vm_private_subnet.split('/')[0].split('.')[0:3] | join('.') %}
+{% set chunk_start = external_snat_chunk_start | int %}
+{% set per_ip = external_snat_vms_per_ip | int %}
+
+apply_snat() {
+  # Create our chain if missing, then rebuild only it.
+  "$IPTABLES" -w 10 -t nat -N "$CHAIN" 2>/dev/null || true
+  "$IPTABLES" -w 10 -t nat -F "$CHAIN"
+
+  # One SNAT rule per external IP: a chunk of {{ per_ip }} VM addresses.
+{% for ip in external_ip_list %}
+  "$IPTABLES" -w 10 -t nat -A "$CHAIN" -m iprange --src-range {{ net3 }}.{{ chunk_start + loop.index0 * per_ip }}-{{ net3 }}.{{ chunk_start - 1 + (loop.index0 + 1) * per_ip }} -o "$IFACE" -m comment --comment "external SNAT chunk {{ loop.index0 }}" -j SNAT --to-source {{ ip }}
+{% endfor %}
+
+  # Fallback for the rest of the VM subnet.
+  "$IPTABLES" -w 10 -t nat -A "$CHAIN" -s "$VM_SUBNET" -o "$IFACE" -m comment --comment "external SNAT fallback" -j SNAT --to-source {{ external_ip_list[0] }}
+
+  # Exactly one jump from POSTROUTING.
+  if ! "$IPTABLES" -w 10 -t nat -C POSTROUTING -s "$VM_SUBNET" -o "$IFACE" -j "$CHAIN" 2>/dev/null; then
+    "$IPTABLES" -w 10 -t nat -A POSTROUTING -s "$VM_SUBNET" -o "$IFACE" -j "$CHAIN"
+  fi
+}
+
+cleanup_legacy() {
+  # Remove the legacy plugin if it is still present.
+  rm -f /usr/share/netfilter-persistent/plugins.d/20-foreign-snat
+
+  # Remove legacy inline SNAT rules from POSTROUTING (added by the old gateway role).
+  local line
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    case "$line" in
+      "-A POSTROUTING"*)
+        eval "\"$IPTABLES\" -w 10 -t nat ${line/-A POSTROUTING/-D POSTROUTING}" || true
+        ;;
+    esac
+  done < <("$IPTABLES" -t nat -S POSTROUTING 2>/dev/null | grep -E 'SNAT Chunk|SNAT Fallback for remaining VMs' || true)
+}
+
+save_rules() {
+  local tmp
+  tmp="$(mktemp /etc/iptables/rules.v4.XXXXXX)"
+  "$IPTABLES_SAVE" > "$tmp"
+  chmod 0640 "$tmp"
+  mv "$tmp" "$RULES_V4"
+}
+
+case "${1:-}" in
+  start|restart|reload|force-reload)
+    cleanup_legacy
+    apply_snat
+    ;;
+  save)
+    cleanup_legacy
+    apply_snat
+    save_rules
+    ;;
+  flush)
+    # flush вызывается после 15-ip4tables flush, который снёс все таблицы.
+    # Мы должны вернуть SNAT.
+    apply_snat
+    save_rules
+    ;;
+  *)
+    echo "Usage: $0 {start|restart|reload|force-reload|save|flush}" >&2
+    exit 1
+    ;;
+esac
