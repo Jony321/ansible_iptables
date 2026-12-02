@@ -1,7 +1,7 @@
 sbog/iptables
 =============
 
-Role to install and configure iptables (vendored fork with external SNAT support).
+Role to install and configure iptables (optional: with external SNAT support).
 
 #### Requirements
 
@@ -94,4 +94,4 @@ Apache 2.0
 
 #### Author Information
 
-Stanislaw Bogatkin (https://sbog.ru), fork maintained by Jony321
+Stanislaw Bogatkin (https://sbog.ru)
