@@ -1,7 +1,7 @@
 sbog/iptables
 =============
 
-Role to install and configure iptables (optional: with external SNAT support).
+Role to install and configure iptables (fork with optional external SNAT).
 
 #### Requirements
 
@@ -36,25 +36,19 @@ iptables:
 
 #### External SNAT (optional)
 
-SNAT for virtual machines behind an external gateway. Disabled by default
-(opt-in). When enabled, the role deploys the netfilter-persistent plugin
-`20-external-snat`, which keeps the nat chain `EXTERNAL_SNAT` (one SNAT rule per
-external IP plus a fallback) and a single jump from `POSTROUTING`. The plugin is
-idempotent and re-applies SNAT on `save`/`start`/`flush`, so SNAT survives
-`flush_all: yes` and reboot.
+SNAT for VMs behind an external gateway. Disabled by default.
+
+Why: SNAT kept inline in `POSTROUTING` is wiped by `flush_all: yes` (VMs lose
+internet), and it clashes with Docker/libvirt/VPN rules. The `20-external-snat`
+netfilter-persistent plugin avoids this: it keeps SNAT in its own chain
+`EXTERNAL_SNAT` with a single jump from `POSTROUTING`, and re-applies it on
+`save`/`start`/`flush`, so SNAT survives `flush_all` and reboot.
 
 ```yaml
-# Enable external SNAT (default: false)
-external_snat_enabled: true
-
-# nat chain that holds the SNAT rules
+external_snat_enabled: true        # default: false
 external_snat_chain: EXTERNAL_SNAT
-
-# First VM host octet used by the first chunk (.10 stays for the fallback)
-external_snat_chunk_start: 11
-
-# Number of VM IPs per external IP (chunk size); override per host if needed
-external_snat_vms_per_ip: 5
+external_snat_chunk_start: 11      # .10 stays for the fallback
+external_snat_vms_per_ip: 5        # VM addresses per external IP (chunk size)
 
 # Provided by the external gateway role / host_vars:
 external_interface: enp1s0f0
@@ -65,13 +59,17 @@ external_vm_private_subnet: 198.51.100.0/24
 external_vm_private_gateway: 198.51.100.1
 ```
 
-Preconditions are asserted before any change: non-empty interface, valid IPv4
-`external_ip` list, `external_subnet_mask` 0-32, `/24` VM subnet with the
-gateway inside it, chunk range not exceeding `.254`, and the interface present
-in `ansible_interfaces` (run the external gateway role / `netplan apply` first).
+Run it after the network (Netplan) is applied — a separate play, so Netplan
+handlers run first:
 
-The plugin also removes the legacy `20-foreign-snat` plugin and legacy inline
-`SNAT Chunk` / `SNAT Fallback` rules from `POSTROUTING`.
+```yaml
+- hosts: hypervisors
+  roles: [jony321.foreign_gateway]
+- hosts: hypervisors
+  roles:
+    - role: sorrowless.iptables
+      when: [external_interface is defined, external_ip is defined]
+```
 
 #### Dependencies
 
