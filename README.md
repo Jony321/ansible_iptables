@@ -1,7 +1,7 @@
 sbog/iptables
 =============
 
-Role to install and configure iptables (fork with optional external SNAT).
+Role to install and configure iptables (with optional external SNAT).
 
 #### Requirements
 
