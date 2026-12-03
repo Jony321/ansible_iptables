@@ -85,26 +85,22 @@
         path: /usr/share/netfilter-persistent/plugins.d/20-external-snat
         state: absent
 
-    # Delete only POSTROUTING jumps to our own chain (matched by chain name,
-    # removed by rule number — no eval). Foreign rules are never touched.
+    # Delete only POSTROUTING jumps to our own chain, matched by the target
+    # chain name. We delete by rule number (from `iptables -L --line-numbers`):
+    # the first match is removed, then the list is re-read. Foreign rules are
+    # never touched.
     - name: External SNAT | Remove EXTERNAL_SNAT chain and jump
       shell: |
         set -e
         CHAIN="{{ external_snat_chain | default('EXTERNAL_SNAT') }}"
         IPT="$(command -v iptables || echo /usr/sbin/iptables)"
         while :; do
-          n=0; target=""
-          while IFS= read -r line; do
-            case "$line" in
-              "-A POSTROUTING "*) n=$((n + 1)) ;;
-              *) continue ;;
-            esac
-            case "$line" in
-              *"-j $CHAIN"*) target="$n"; break ;;
-            esac
-          done < <("$IPT" -w 10 -t nat -S POSTROUTING 2>/dev/null || true)
-          [ -z "$target" ] && break
-          "$IPT" -w 10 -t nat -D POSTROUTING "$target" || break
+          rule_number=$(
+            "$IPT" -w 10 -t nat -L POSTROUTING --line-numbers -n 2>/dev/null \
+            | awk -v c="$CHAIN" '$2 == c {print $1; exit}'
+          )
+          [ -z "$rule_number" ] && break
+          "$IPT" -w 10 -t nat -D POSTROUTING "$rule_number" || break
         done
         "$IPT" -w 10 -t nat -F "$CHAIN" 2>/dev/null || true
         "$IPT" -w 10 -t nat -X "$CHAIN" 2>/dev/null || true

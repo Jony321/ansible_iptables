@@ -36,71 +36,74 @@ VM_SUBNET="{{ external_vm_private_subnet }}"
 IFACE="{{ external_interface }}"
 RULES_V4="/etc/iptables/rules.v4"
 
+# One external IP per chunk. Rendered from external_ip_list (asserted IPv4).
+EXTERNAL_IPS=({{ external_ip_list | join(' ') }})
+
+# First host octet of the first chunk (default 11) and the chunk size.
+CHUNK_START={{ external_snat_chunk_start | int }}
+PER_IP={{ external_snat_vms_per_ip | int }}
+
+# First three octets of the VM subnet: "198.51.100.0/24" -> "198.51.100".
+# Chunk ranges differ only in the last octet, so it is used as a fixed prefix.
+NET3="${VM_SUBNET%.*}"
+
 IPTABLES="$(command -v iptables || echo /usr/sbin/iptables)"
 IPTABLES_SAVE="$(command -v iptables-save || echo /usr/sbin/iptables-save)"
 
-# net3 = first three octets of the VM subnet ("198.51.100" for 198.51.100.0/24).
-# Chunk ranges differ only in the last octet, so these three octets are used as
-# a constant prefix when building --src-range values below.
-{% set net3 = external_vm_private_subnet.split('/')[0].split('.')[0:3] | join('.') %}
-# chunk_start = first last-octet of the first chunk (default 11).
-# per_ip      = how many VM addresses fit into one chunk (default 5).
-{% set chunk_start = external_snat_chunk_start | int %}
-{% set per_ip = external_snat_vms_per_ip | int %}
-
+# Build nat/EXTERNAL_SNAT: one SNAT rule per external IP + a fallback rule.
 apply_snat() {
-  # Create our chain if missing, then rebuild only it.
   "$IPTABLES" -w 10 -t nat -N "$CHAIN" 2>/dev/null || true
   "$IPTABLES" -w 10 -t nat -F "$CHAIN"
 
-  # One SNAT rule per external IP. Chunk i covers last octets
-  # [chunk_start + i*per_ip .. chunk_start - 1 + (i+1)*per_ip],
-  # i.e. for i=0: chunk_start .. chunk_start+per_ip-1 (see example above).
-  # loop.index0 is the 0-based chunk index (0, 1, 2, ...).
-{% for ip in external_ip_list %}
-  "$IPTABLES" -w 10 -t nat -A "$CHAIN" -m iprange --src-range {{ net3 }}.{{ chunk_start + loop.index0 * per_ip }}-{{ net3 }}.{{ chunk_start - 1 + (loop.index0 + 1) * per_ip }} -o "$IFACE" -m comment --comment "external SNAT chunk {{ loop.index0 }}" -j SNAT --to-source {{ ip }}
-{% endfor %}
+  # Chunk i (0-based) covers last octets [first_octet .. last_octet] where
+  #   first_octet = CHUNK_START + i * PER_IP
+  #   last_octet  = first_octet + PER_IP - 1
+  # Example: CHUNK_START=11, PER_IP=5 -> chunk 0 = .11-.15, chunk 1 = .16-.20.
+  local i=0 ip first_octet last_octet
+  for ip in "${EXTERNAL_IPS[@]}"; do
+    first_octet=$(( CHUNK_START + i * PER_IP ))
+    last_octet=$(( first_octet + PER_IP - 1 ))
+    "$IPTABLES" -w 10 -t nat -A "$CHAIN" \
+      -m iprange --src-range "${NET3}.${first_octet}-${NET3}.${last_octet}" \
+      -o "$IFACE" -m comment --comment "external SNAT chunk $i" \
+      -j SNAT --to-source "$ip"
+    i=$(( i + 1 ))
+  done
 
-  # Fallback for the rest of the VM subnet.
-  "$IPTABLES" -w 10 -t nat -A "$CHAIN" -s "$VM_SUBNET" -o "$IFACE" -m comment --comment "external SNAT fallback" -j SNAT --to-source {{ external_ip_list[0] }}
+  # Everything else in the VM subnet -> first external IP.
+  "$IPTABLES" -w 10 -t nat -A "$CHAIN" \
+    -s "$VM_SUBNET" -o "$IFACE" -m comment --comment "external SNAT fallback" \
+    -j SNAT --to-source "${EXTERNAL_IPS[0]}"
 
-  # Exactly one jump from POSTROUTING.
+  # Exactly one jump from POSTROUTING into the chain.
   if ! "$IPTABLES" -w 10 -t nat -C POSTROUTING -s "$VM_SUBNET" -o "$IFACE" -j "$CHAIN" 2>/dev/null; then
     "$IPTABLES" -w 10 -t nat -A POSTROUTING -s "$VM_SUBNET" -o "$IFACE" -j "$CHAIN"
   fi
 }
 
+# Remove legacy rules left by the old gateway role:
+#   * the old plugin file 20-foreign-snat;
+#   * old inline SNAT rules in POSTROUTING, identified by their comments
+#     "SNAT Chunk N" / "SNAT Fallback for remaining VMs".
+# Foreign POSTROUTING rules (VPN, Docker, libvirt, ...) never carry these
+# comments and are never touched.
 cleanup_legacy() {
-  # Remove the legacy plugin if it is still present.
   rm -f /usr/share/netfilter-persistent/plugins.d/20-foreign-snat
 
-  # Remove only OUR legacy inline SNAT rules from POSTROUTING — the ones added
-  # by the old gateway role, identified by the exact comments "SNAT Chunk N"
-  # and "SNAT Fallback for remaining VMs". Foreign POSTROUTING rules (VPN,
-  # libvirt, Docker, ...) never carry these comments and are NOT touched.
-  # Rules are deleted by number (computed from `iptables -S` order), so no eval
-  # and no string reconstruction is needed.
-  local line n target
+  # Delete the first matching rule, then re-read the list (removing a rule
+  # shifts the numbers after it, so we always take the first match again).
+  local rule_number
   while :; do
-    n=0
-    target=""
-    while IFS= read -r line; do
-      case "$line" in
-        "-A POSTROUTING "*) n=$((n + 1)) ;;
-        *) continue ;;
-      esac
-      case "$line" in
-        *'--comment "SNAT Chunk '*|*'--comment "SNAT Fallback for remaining VMs"'*)
-          target="$n"
-          break
-          ;;
-      esac
-    done < <("$IPTABLES" -w 10 -t nat -S POSTROUTING 2>/dev/null || true)
-    [ -z "$target" ] && break
-    "$IPTABLES" -w 10 -t nat -D POSTROUTING "$target" || break
+    rule_number=$(
+      "$IPTABLES" -w 10 -t nat -L POSTROUTING --line-numbers -n 2>/dev/null \
+      | awk '/SNAT Chunk|SNAT Fallback for remaining VMs/ {print $1; exit}'
+    )
+    [ -z "$rule_number" ] && break
+    "$IPTABLES" -w 10 -t nat -D POSTROUTING "$rule_number" || break
   done
 }
 
+# Save current rules atomically (temp file + rename).
 save_rules() {
   local tmp
   tmp="$(mktemp /etc/iptables/rules.v4.XXXXXX)"
