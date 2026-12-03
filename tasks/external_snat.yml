@@ -15,6 +15,25 @@
   become: yes
   when: external_snat_enabled | bool
   block:
+    # Check that all required variables exist BEFORE normalizing external_ip.
+    # Without this, a missing external_ip would make the set_fact below fail
+    # with an unclear "undefined variable" error.
+    - name: External SNAT | Assert required variables are defined
+      assert:
+        that:
+          - external_interface is defined and external_interface | length > 0
+          - external_ip is defined
+          - external_subnet_mask is defined
+          - external_gateway is defined
+          - external_vm_private_subnet is defined
+          - external_vm_private_gateway is defined
+        fail_msg: >-
+          external_snat_enabled is true, but required external_* variables are
+          not set (external_interface, external_ip, external_subnet_mask,
+          external_gateway, external_vm_private_subnet,
+          external_vm_private_gateway). Define them in host_vars for this host,
+          or set external_snat_enabled: false.
+
     - name: External SNAT | Normalize external_ip to list
       set_fact:
         external_ip_list: >-
@@ -26,13 +45,9 @@
     - name: External SNAT | Assert preconditions
       assert:
         that:
-          - external_interface is defined and external_interface | length > 0
           - external_ip_list | length > 0
           - external_ip_list | select('match', '^\d{1,3}(\.\d{1,3}){3}$') | list | length == external_ip_list | length
-          - external_subnet_mask is defined
           - external_subnet_mask | int >= 0 and external_subnet_mask | int <= 32
-          - external_gateway is defined
-          - external_vm_private_subnet is defined
           - external_vm_private_subnet.split('/') | length == 2
           - external_vm_private_subnet.split('/')[1] | int == 24
           - external_vm_private_gateway.split('.')[0:3] == external_vm_private_subnet.split('/')[0].split('.')[0:3]
@@ -70,13 +85,27 @@
         path: /usr/share/netfilter-persistent/plugins.d/20-external-snat
         state: absent
 
+    # Delete only POSTROUTING jumps to our own chain (matched by chain name,
+    # removed by rule number — no eval). Foreign rules are never touched.
     - name: External SNAT | Remove EXTERNAL_SNAT chain and jump
       shell: |
         set -e
         CHAIN="{{ external_snat_chain | default('EXTERNAL_SNAT') }}"
-        while rule=$(iptables -w 10 -t nat -S POSTROUTING 2>/dev/null | grep -F -- "-j $CHAIN" | head -n1) && [ -n "$rule" ]; do
-          eval "iptables -w 10 -t nat ${rule/-A POSTROUTING/-D POSTROUTING}" || break
+        IPT="$(command -v iptables || echo /usr/sbin/iptables)"
+        while :; do
+          n=0; target=""
+          while IFS= read -r line; do
+            case "$line" in
+              "-A POSTROUTING "*) n=$((n + 1)) ;;
+              *) continue ;;
+            esac
+            case "$line" in
+              *"-j $CHAIN"*) target="$n"; break ;;
+            esac
+          done < <("$IPT" -w 10 -t nat -S POSTROUTING 2>/dev/null || true)
+          [ -z "$target" ] && break
+          "$IPT" -w 10 -t nat -D POSTROUTING "$target" || break
         done
-        iptables -w 10 -t nat -F "$CHAIN" 2>/dev/null || true
-        iptables -w 10 -t nat -X "$CHAIN" 2>/dev/null || true
+        "$IPT" -w 10 -t nat -F "$CHAIN" 2>/dev/null || true
+        "$IPT" -w 10 -t nat -X "$CHAIN" 2>/dev/null || true
       changed_when: false
